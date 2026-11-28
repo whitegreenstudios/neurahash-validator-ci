@@ -1,0 +1,60 @@
+name: S1 light validator
+# Runs the NeuraHash stage-S1 LIGHT validator (public neurahash-miner, tools/glm_s1_attester.py --mode light)
+# on GitHub-hosted runners: every 15 minutes, ~12 minutes per run. State (last attested event + local log) is
+# carried between runs with actions/cache, so each run catches up from where the last stopped. No GPU.
+# The validator key lives only in the repository secret VALIDATOR_KEY and is never printed.
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: s1-validator
+  cancel-in-progress: false
+env:
+  MINER_COMMIT: b4a53465461285ad0c644bbf134c89bbefa7e47a   # public neurahash-miner 3.9.9
+  CAMPAIGN: 508ed8c1ec9a2f9a
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Get the public miner code (pinned)
+        run: |
+          git clone --quiet https://github.com/whitegreenstudios/neurahash-miner app
+          git -C app checkout --quiet "$MINER_COMMIT"
+          pip install --quiet numpy eth-account
+      - name: Restore validator state
+        uses: actions/cache/restore@v4
+        with:
+          path: validator_out
+          key: s1-state-${{ github.run_id }}
+          restore-keys: s1-state-
+      - name: Run the light validator for ~12 minutes
+        env:
+          VALIDATOR_KEY: ${{ secrets.VALIDATOR_KEY }}
+        run: |
+          umask 077
+          python3 -c 'import os,json;json.dump({"key":os.environ["VALIDATOR_KEY"].strip()},open("key.json","w"))'
+          mkdir -p validator_out
+          cd app
+          set +e
+          timeout --signal=INT 720 python3 tools/glm_s1_attester.py --mode light --campaign "$CAMPAIGN" \
+              --key-file ../key.json --attest-dir ../validator_out --follow --poll-s 60
+          rc=$?
+          rm -f ../key.json
+          echo "validator rc=$rc (124 = normal stop by timeout)"
+          exit 0
+      - name: Save validator state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: validator_out
+          key: s1-state-${{ github.run_id }}
+      - name: Show status
+        if: always()
+        run: cat validator_out/*.status.json 2>/dev/null | head -c 2000 || true
